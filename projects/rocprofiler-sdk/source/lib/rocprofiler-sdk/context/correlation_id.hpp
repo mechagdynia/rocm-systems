@@ -70,6 +70,18 @@ struct correlation_id
     uint32_t add_kern_count();
     uint32_t sub_kern_count();
 
+    /// Reset the id for reuse from the free list: fresh internal id, thread, counts and
+    /// ancestor. The object address is stable, so pointers handed out by earlier callers
+    /// (e.g. a trailing pop_latest_correlation_id after the final sub_ref_count) never dangle.
+    void reset_for_reuse(uint32_t _cnt, rocprofiler_thread_id_t _tid, uint64_t _internal) noexcept
+    {
+        thread_idx          = _tid;
+        internal            = _internal;
+        ancestor            = 0;
+        m_kern_count.store(0, std::memory_order_relaxed);
+        m_ref_count.store(_cnt, std::memory_order_relaxed);
+    }
+
 private:
     std::atomic<uint32_t> m_kern_count = {0};
     std::atomic<uint32_t> m_ref_count  = {0};

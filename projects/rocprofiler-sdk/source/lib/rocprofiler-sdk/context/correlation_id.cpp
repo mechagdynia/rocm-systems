@@ -45,6 +45,24 @@ get_correlation_id_map()
     return _v;
 }
 
+/// Free list of retired correlation id objects, ready to be reused by construct().
+/// Retired ids are kept (not freed) so that a pointer to a correlation_id handed out
+/// earlier never dangles: callers may still hold the pointer for a moment after their
+/// last reference (the API functors call pop_latest_correlation_id(corr_id) after the
+/// final sub_ref_count()). Storage stays bounded by the largest number of ids that were
+/// live at the same time instead of growing with every traced operation.
+///
+/// Lock ordering: the correlation id map is always locked BEFORE the free list (retirement
+/// moves an entry from the map to the free list while holding both). construct() only ever
+/// locks the free list on its own, so the ordering is never inverted.
+auto*&
+get_correlation_id_free_list()
+{
+    using data_type = common::container::stable_vector<std::unique_ptr<correlation_id>>;
+    static auto*& _v = common::static_object<common::Synchronized<data_type>>::construct();
+    return _v;
+}
+
 auto&
 get_latest_correlation_id_impl()
 {
@@ -123,6 +141,32 @@ correlation_id::sub_ref_count()
                     << fmt::format("failed to emplace correlation id retirement for {}", internal);
             }
         }
+
+        // Last reference released and the retirement record is emitted: hand the object to
+        // the free list so construct() can reuse it instead of leaking 56 bytes per traced
+        // operation. The map keeps a unique_ptr to the object alive (stable address), so
+        // pointers held by stragglers (a trailing pop_latest_correlation_id after the final
+        // sub_ref_count) never dangle. Ownership of the storage moves to the free list; the
+        // retired object stays allocated until process exit or the next reuse.
+        if(auto* corr_id_map = get_correlation_id_map(); corr_id_map)
+        {
+            if(auto* free_list = get_correlation_id_free_list())
+            {
+                corr_id_map->wlock([this, free_list](auto& data) {
+                    for(auto& entry : data)
+                    {
+                        if(entry.get() == this)
+                        {
+                            free_list->wlock(
+                                [reused = std::move(entry)](auto& free_data) mutable {
+                                    free_data.emplace_back(std::move(reused));
+                                });
+                            break;
+                        }
+                    }
+                });
+            }
+        }
     }
 
     return _ret;
@@ -157,7 +201,28 @@ correlation_tracing_service::construct(uint32_t _init_ref_count)
 
     auto  _internal_id = get_unique_internal_id();
     auto* corr_id_map  = get_correlation_id_map();
-    if(!corr_id_map) return nullptr;
+    auto* free_list    = get_correlation_id_free_list();
+    if(!corr_id_map || !free_list) return nullptr;
+
+    // Reuse a retired id when one is available: the object address is stable (the map keeps
+    // ownership), so the reset is safe even if a caller still holds the pointer after its
+    // last sub_ref_count(). Only the state is refreshed.
+    auto* reused = free_list->wlock([](auto& data) -> correlation_id* {
+        if(data.empty()) return nullptr;
+        auto* ptr = data.back().get();
+        data.pop_back();
+        return ptr;
+    });
+
+    if(reused)
+    {
+        reused->reset_for_reuse(_init_ref_count, common::get_tid(), _internal_id);
+        if(auto* prev_api_corr_id = get_latest_correlation_id())
+            reused->ancestor = prev_api_corr_id->internal;
+        get_latest_correlation_id_impl().emplace_back(reused);
+        return reused;
+    }
+
     auto& ret = corr_id_map->wlock([](auto& data) -> auto& { return data.emplace_back(); });
 
     ret = std::make_unique<correlation_id>(_init_ref_count, common::get_tid(), _internal_id);
@@ -236,6 +301,13 @@ void
 correlation_id_finalize()
 {
     if(!get_correlation_id_map()) return;
+
+    // Drop the free list first: nothing is retired from it after this point, and the
+    // objects it owns are only reachable through construct(), which now refuses to run
+    // during finalization. The map entries moved to the free list were nulled out on the
+    // way there, so the sweep below skips them.
+    if(auto* free_list = get_correlation_id_free_list())
+        free_list->wlock([](auto& data) { data.clear(); });
 
     get_correlation_id_map()->rlock([](const auto& data) {
         uint64_t ndangling = 0;
